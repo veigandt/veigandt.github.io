@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>QR Scanner — Клиентская декодировка</title>
+    <style>
+        body{font-family:system-ui,Arial;margin:12px;color:#111}
+        header{display:flex;align-items:center;gap:12px}
+        video{width:100%;max-width:800px;border-radius:8px;background:#000}
+        #overlay{position:absolute;left:0;top:0;pointer-events:none}
+        #controls{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+        button{padding:8px 12px;border-radius:6px;border:1px solid #ccc;background:#f7f7f7}
+        #result{margin-top:12px;padding:10px;border-radius:6px;background:#f2f2f8;border:1px solid #e0e0ee}
+        .hidden{display:none}
+        .wrap{position:relative;display:inline-block;width:100%}
+    </style>
+</head>
+<body>
+<header>
+    <h2>QR Scanner (клиентская декодировка)</h2>
+</header>
+
+<div class="wrap">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay" class="hidden"></canvas>
+</div>
+
+<div id="controls">
+    <button id="startBtn">Старт</button>
+    <button id="stopBtn" disabled>Стоп</button>
+    <button id="torchBtn" class="hidden">Включить фонарик</button>
+    <label style="align-self:center"><input id="continuous" type="checkbox"> Непрерывный режим</label>
+</div>
+
+<div id="result">Результат: <strong id="resText">—</strong></div>
+
+<!-- ZXing (UMD build) -->
+<script src="https://unpkg.com/@zxing/library@0.19.1/umd/index.min.js"></script>
+
+<script>
+    /*
+      Принцип:
+      1) Получаем доступ к камере (facingMode: environment).
+      2) ZXing.BrowserMultiFormatReader выполняет декодирование в браузере в реальном времени.
+      3) При успешном скане останавливаем или продолжаем в зависимости от настроек.
+      4) Все данные остаются на устройстве, изображения не отправляются на сервер.
+    */
+
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const torchBtn = document.getElementById('torchBtn');
+    const resText = document.getElementById('resText');
+    const continuousCheckbox = document.getElementById('continuous');
+
+    let codeReader = null;
+    let currentStream = null;
+    let track = null;
+    let torchOn = false;
+
+    async function startScanner() {
+        resText.textContent = 'Инициализация камеры...';
+        startBtn.disabled = true;
+
+        // Настройки getUserMedia: задняя камера если доступна
+        const constraints = {
+            video: {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+            },
+            audio: false
+        };
+
+        try {
+            currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (err) {
+            resText.textContent = 'Ошибка доступа к камере: ' + err.message;
+            startBtn.disabled = false;
+            return;
+        }
+
+        video.srcObject = currentStream;
+        await video.play();
+
+        // Параметры overlay canvas (для рисования рамки)
+        overlay.width = video.videoWidth;
+        overlay.height = video.videoHeight;
+        overlay.style.width = video.offsetWidth + 'px';
+        overlay.style.height = video.offsetHeight + 'px';
+        overlay.classList.remove('hidden');
+
+        // Запоминаем видеотрек для управления (например, фонарик)
+        track = currentStream.getVideoTracks()[0];
+        updateTorchAvailability();
+
+        // Инициализация ZXing
+        codeReader = new ZXing.BrowserMultiFormatReader();
+
+        // Callback-режим: функция вызывается при любом результате или ошибке
+        const onResult = (result, err) => {
+            if (result) {
+                // result.text содержит строку QR
+                handleDetected(result.text);
+                // можно нарисовать точки результата, если нужны подробности
+                drawResult(result);
+                if (!continuousCheckbox.checked) {
+                    stopScanner();
+                }
+            }
+            // err будет заполнен, когда кадр не распознан — игнорируем
+        };
+
+        // decodeFromVideoDevice автоматически выбирает устройство, если передать null
+        try {
+            // Второй аргумент может быть DOM-element или его id
+            codeReader.decodeFromVideoDevice(null, video, onResult);
+            resText.textContent = 'Ищем QR...';
+            stopBtn.disabled = false;
+        } catch (e) {
+            resText.textContent = 'Ошибка декодера: ' + e.message;
+            stopBtn.disabled = false;
+            startBtn.disabled = false;
+        }
+    }
+
+    function stopScanner() {
+        resText.textContent = 'Остановлено';
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        overlay.classList.add('hidden');
+
+        if (codeReader) {
+            try { codeReader.reset(); } catch (_) {}
+            codeReader = null;
+        }
+
+        if (currentStream) {
+            currentStream.getTracks().forEach(t => t.stop());
+            currentStream = null;
+            track = null;
+        }
+        torchOn = false;
+        torchBtn.classList.add('hidden');
+        torchBtn.textContent = 'Включить фонарик';
+    }
+
+    function handleDetected(text) {
+        // Место для вашей логики — например показать, скопировать, открыть URL и т.д.
+        resText.textContent = text;
+        // пример: если это URL — показываем кнопку для открытия
+        if (/^https?:\/\//i.test(text)) {
+            // создаём ссылку
+            resText.innerHTML = `<a href="${text}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+        }
+    }
+
+    function drawResult(result) {
+        // Если результат содержит точки, можно отрисовать рамку
+        try {
+            const ctx = overlay.getContext('2d');
+            ctx.clearRect(0,0,overlay.width,overlay.height);
+            ctx.lineWidth = Math.max(2, overlay.width * 0.005);
+            ctx.strokeStyle = 'lime';
+            if (result.getResultPoints) {
+                const pts = result.getResultPoints();
+                if (pts && pts.length >= 2) {
+                    ctx.beginPath();
+                    ctx.moveTo(pts[0].getX(), pts[0].getY());
+                    for (let i=1;i<pts.length;i++){
+                        ctx.lineTo(pts[i].getX(), pts[i].getY());
+                    }
+                    ctx.closePath();
+                    ctx.stroke();
+                }
+            }
+        } catch(e) {
+            // ignore drawing errors
+        }
+    }
+
+    async function updateTorchAvailability() {
+        if (!track || !track.getCapabilities) { torchBtn.classList.add('hidden'); return; }
+        const cap = track.getCapabilities();
+        if (cap.torch) {
+            torchBtn.classList.remove('hidden');
+        } else {
+            torchBtn.classList.add('hidden');
+        }
+    }
+
+    async function toggleTorch() {
+        if (!track) return;
+        try {
+            torchOn = !torchOn;
+            await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+            torchBtn.textContent = torchOn ? 'Выключить фонарик' : 'Включить фонарик';
+        } catch (err) {
+            console.warn('Torch control failed', err);
+            // многие браузеры/устройства не поддерживают torch через applyConstraints
+        }
+    }
+
+    // События кнопок
+    startBtn.addEventListener('click', startScanner);
+    stopBtn.addEventListener('click', stopScanner);
+    torchBtn.addEventListener('click', toggleTorch);
+
+    // Безопасный авто-стоп при закрытии вкладки
+    window.addEventListener('pagehide', stopScanner);
+</script>
+</body>
+</html>
